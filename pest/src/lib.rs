@@ -351,6 +351,10 @@ pub use crate::parser_state::{
 pub use crate::position::Position;
 pub use crate::span::{Lines, LinesSpan, Span, merge_spans};
 pub use crate::stack::Stack;
+#[cfg(feature = "std")]
+pub use crate::thread_state::{
+    last_parse_calls, set_thread_call_limit, set_thread_short_error_lines,
+};
 pub use crate::token::Token;
 use core::fmt::Debug;
 use core::hash::Hash;
@@ -370,6 +374,8 @@ While prec_climber is going to be kept in 2.x minor and patch releases, it may b
 pub mod prec_climber;
 mod span;
 mod stack;
+#[cfg(feature = "std")]
+mod thread_state;
 mod token;
 
 #[doc(hidden)]

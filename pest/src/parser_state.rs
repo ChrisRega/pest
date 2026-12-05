@@ -96,7 +96,8 @@ static CALL_LIMIT: AtomicUsize = AtomicUsize::new(0);
 /// [`ParserState::repeat`], [`ParserState::optional`], [`ParserState::lookahead`],
 /// [`ParserState::atomic`], and [`ParserState::stack_push`] consume this budget.
 /// Calls are not refunded after returning or backtracking. Repetition counts
-/// its entry, not each iteration of its closure. Primitive matches and
+/// each iteration, including the final failed attempt. `skip_until` also
+/// charges each skipped byte (after scanning, capped at the limit). Primitive matches and
 /// [`ParserState::restore_on_err`] do not consume this cumulative budget.
 /// A refused entry fails the parse with "call limit reached", even if an
 /// alternative or optional expression would otherwise recover.
@@ -192,6 +193,15 @@ struct CallLimitTracker {
 
 impl Default for CallLimitTracker {
     fn default() -> Self {
+        #[cfg(feature = "std")]
+        let call_limit = crate::thread_state::THREAD_CALL_LIMIT.with(core::cell::Cell::get);
+        #[cfg(feature = "std")]
+        let call_limit = if call_limit == 0 {
+            CALL_LIMIT.load(Ordering::Relaxed)
+        } else {
+            call_limit
+        };
+        #[cfg(not(feature = "std"))]
         let call_limit = CALL_LIMIT.load(Ordering::Relaxed);
         Self {
             current_call_limit: (call_limit > 0).then_some((0, call_limit)),
@@ -202,6 +212,19 @@ impl Default for CallLimitTracker {
 }
 
 impl CallLimitTracker {
+    // Skipped bytes are charged after scanning, capped at the configured limit.
+    fn increment_by(&mut self, calls: usize) {
+        if let Some((current, limit)) = &mut self.current_call_limit {
+            *current = current.saturating_add(calls).min(*limit);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn record(&self) {
+        let calls = self.current_call_limit.map_or(0, |(n, _)| n);
+        crate::thread_state::LAST_PARSE_CALLS.with(|c| c.set(calls));
+    }
+
     #[inline]
     fn limit_reached(&self) -> bool {
         self.limit_reached.is_some()
@@ -649,7 +672,12 @@ where
 {
     let state = ParserState::new(input);
 
-    match f(state) {
+    let result = f(state);
+    #[cfg(feature = "std")]
+    match &result {
+        Ok(state) | Err(state) => state.call_tracker.record(),
+    }
+    match result {
         Ok(state) if !state.call_tracker.limit_reached() => {
             let len = state.queue.len();
             Ok(new(Rc::new(state.queue), input, None, 0, len))
@@ -670,6 +698,12 @@ where
                 }
             };
 
+            #[cfg(feature = "std")]
+            let input = if crate::thread_state::SHORT_ERROR_LINES.with(core::cell::Cell::get) {
+                &input[..state.attempt_pos]
+            } else {
+                input
+            };
             if state.parse_attempts.enabled {
                 Err(Error::new_from_pos_with_parsing_attempts(
                     variant,
@@ -1111,7 +1145,7 @@ impl<'i, R: RuleType> ParserState<'i, R> {
 
         loop {
             match result {
-                Ok(state) => result = f(state),
+                Ok(state) => result = f(state.inc_call_check_limit()?),
                 Err(state) if state.call_tracker.limit_reached() => return Err(state),
                 Err(state) => return Ok(state),
             };
@@ -1410,7 +1444,9 @@ impl<'i, R: RuleType> ParserState<'i, R> {
     /// ```
     #[inline]
     pub fn skip_until(mut self: Box<Self>, strings: &[&str]) -> ParseResult<Box<Self>> {
+        let start = self.position.pos();
         self.position.skip_until(strings);
+        self.call_tracker.increment_by(self.position.pos() - start);
         Ok(self)
     }
 
@@ -2087,7 +2123,12 @@ mod test {
                     let state = result.unwrap_or_else(|state| state);
                     assert_eq!(
                         state.call_tracker.current_call_limit,
-                        Some((initial_calls + usize::from(name != "restore_on_err"), 10)),
+                        Some((
+                            initial_calls
+                                + usize::from(name != "restore_on_err")
+                                + usize::from(name == "repeat" && input == "x"),
+                            10,
+                        )),
                         "{name} on {input:?}"
                     );
                     assert!(!state.call_tracker.limit_reached(), "{name}");
@@ -2188,7 +2229,7 @@ mod test {
             })
             .unwrap();
         assert_eq!(state.position.pos(), input.len());
-        assert_eq!(state.call_tracker.current_call_limit, Some((35, 100)));
+        assert_eq!(state.call_tracker.current_call_limit, Some((51, 100)));
         assert!(!state.call_tracker.limit_reached());
     }
 
